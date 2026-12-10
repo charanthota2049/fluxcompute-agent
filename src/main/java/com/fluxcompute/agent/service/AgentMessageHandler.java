@@ -4,6 +4,7 @@ package com.fluxcompute.agent.service;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Component;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
@@ -100,5 +101,17 @@ public class AgentMessageHandler extends TextWebSocketHandler {
             // This prevents ordinary workload failures from
             // propagating out of this WebSocket handler.
         }
+    }
+
+    @Override
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws Exception {
+        agentStatusService.setSession(session);
+        System.out.println("Heartbeat session closed :"+session.getId());
+    }
+
+    @Override
+    public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+        agentStatusService.setSession(session);
+        System.out.println("Heartbeat session registered :"+ session.getId());
     }
 }

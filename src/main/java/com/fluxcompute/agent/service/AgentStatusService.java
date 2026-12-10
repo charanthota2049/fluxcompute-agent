@@ -41,7 +41,13 @@ public class AgentStatusService {
                         response.put("memoryUsage",info.getMemoryUsage());
                         response.put("totalStorage",info.getTotalStorage());
                         response.put("freeStorage",info.getFreeStorage());
-                        curr.sendMessage(new TextMessage(objectMapper.writeValueAsString(response)));
+                        response.put("gpuAvailable",info.isGpuAvailable());
+                        response.set("gpus",objectMapper.valueToTree(info.getGpus()));
+                        synchronized(curr){
+                            if(curr.isOpen()){
+                                curr.sendMessage(new TextMessage(objectMapper.writeValueAsString(response)));
+                            }
+                        }
                     }
                 }
             }

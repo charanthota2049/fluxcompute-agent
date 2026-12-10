@@ -1,5 +1,6 @@
 package com.fluxcompute.agent.model;
 
+import java.util.*;
 import lombok.*;
 
 @Getter
@@ -20,6 +21,10 @@ public class ResourceInfo {
     private long totalStorage;
 
     private long freeStorage;
+
+    private boolean gpuAvailable;
+
+    private List<GpuInfo> gpus = List.of();
 
     // private long usedStorage;
 }
