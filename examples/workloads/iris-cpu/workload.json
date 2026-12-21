@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "Iris CPU classification",
+  "runtime": "ml-cpu",
+  "entrypoint": "train.py",
+  "args": [],
+  "resources": {
+    "cpuCores": 1,
+    "memoryMiB": 512,
+    "gpuCount": 0,
+    "minGpuMemoryMiB": 0
+  },
+  "timeoutSeconds": 300
+}

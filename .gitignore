@@ -31,3 +31,7 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Provider identity, durable job ledger, downloaded workloads and results
+agent-state/
+agent-workloads/

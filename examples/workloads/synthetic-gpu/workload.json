@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "name": "Synthetic PyTorch GPU classification",
+  "runtime": "ml-gpu",
+  "entrypoint": "train.py",
+  "args": ["--epochs", "10"],
+  "resources": {
+    "cpuCores": 2,
+    "memoryMiB": 4096,
+    "gpuCount": 1,
+    "minGpuMemoryMiB": 2048
+  },
+  "timeoutSeconds": 600
+}

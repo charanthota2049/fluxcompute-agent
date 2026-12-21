@@ -1,140 +1,126 @@
-
 package com.fluxcompute.agent.service;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.ByteArrayResource;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
+import com.fluxcompute.agent.config.AgentProperties;
+import com.fluxcompute.agent.model.ExecutionResult;
+import java.io.*;
+import java.nio.file.*;
+import java.util.zip.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.util.LinkedMultiValueMap;
-import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
-
-import java.io.IOException;
-import java.io.OutputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 @Service
 public class JobResultUploadService {
+    private static final Logger log = LoggerFactory.getLogger(JobResultUploadService.class);
+    private final RestClient client;
+    private final AgentProperties properties;
+    private final JobStore store;
+    private final NodeRegistrationService registration;
 
-    private final RestClient restClient;
-
-    public JobResultUploadService(
-            @Value("${fluxcompute.server.base-url}") String serverBaseUrl) {
-
-        this.restClient = RestClient.builder()
-                .baseUrl(serverBaseUrl)
-                .build();
+    public JobResultUploadService(RestClient client, AgentProperties properties, JobStore store,
+                                  NodeRegistrationService registration) {
+        this.client = client;
+        this.properties = properties;
+        this.store = store;
+        this.registration = registration;
     }
 
-    public void uploadResult(
-            Long jobId,
-            String status,
-            long exitCode,
-            String logs
-    ) throws Exception {
-
-        // 1. Locate the directory containing the generated artifacts
-        Path jobDirectory = Path.of(
-                "agent-workloads",
-                "jobs",
-                jobId.toString()
-        ).toAbsolutePath().normalize();
-
-        Path outputDirectory = jobDirectory.resolve("output");
-
-        if (!Files.isDirectory(outputDirectory)) {
-            throw new IOException(
-                    "Output directory does not exist: " + outputDirectory
-            );
-        }
-
-        // 2. Create a ZIP file outside the output directory
-        Path artifactsZip = jobDirectory.resolve("artifacts.zip");
-
-        createZip(outputDirectory, artifactsZip);
-
-        System.out.println("Artifacts ZIP created: " + artifactsZip);
-        System.out.println("ZIP size: " + Files.size(artifactsZip) + " bytes");
-
-        // 3. Read the ZIP file, not the output directory
-        byte[] artifactBytes = Files.readAllBytes(artifactsZip);
-
-        // 4. Prepare multipart form data
-        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
-
-        body.add("status", status);
-        body.add("exitCode", Long.toString(exitCode));
-        body.add("logs", logs == null ? "" : logs);
-
-        ByteArrayResource artifactResource =
-                new ByteArrayResource(artifactBytes) {
-                    @Override
-                    public String getFilename() {
-                        return "artifacts.zip";
-                    }
-                };
-
-        HttpHeaders artifactHeaders = new HttpHeaders();
-        artifactHeaders.setContentType(MediaType.APPLICATION_OCTET_STREAM);
-
-        body.add(
-                "artifacts",
-                new HttpEntity<>(artifactResource, artifactHeaders)
-        );
-
-        // 5. Upload the result to the main FluxCompute server
-        restClient.post()
-                .uri("/api/jobs/{jobId}/result", jobId)
-                .contentType(MediaType.MULTIPART_FORM_DATA)
-                .body(body)
-                .retrieve()
-                .toBodilessEntity();
-
-        System.out.println(
-                "Result uploaded successfully for job " + jobId
-        );
+    public void saveResult(long jobId, ExecutionResult result) throws IOException {
+        // Save the execution outcome before packaging/uploading, so a network failure cannot lose it.
+        store.finish(jobId, result);
     }
 
-    private void createZip(Path sourceDirectory, Path zipFile)
-            throws IOException {
-
-        // Re-create the ZIP each time
-        Files.deleteIfExists(zipFile);
-
-        try (OutputStream outputStream =
-                     Files.newOutputStream(zipFile);
-             ZipOutputStream zipOutputStream =
-                     new ZipOutputStream(outputStream)) {
-
-            try (var paths = Files.walk(sourceDirectory)) {
-                paths.filter(Files::isRegularFile)
-                        .forEach(file -> {
-                            try {
-                                // Preserve paths relative to output/
-                                String entryName = sourceDirectory
-                                        .relativize(file)
-                                        .toString()
-                                        .replace('\\', '/');
-
-                                zipOutputStream.putNextEntry(
-                                        new ZipEntry(entryName)
-                                );
-
-                                Files.copy(file, zipOutputStream);
-                                zipOutputStream.closeEntry();
-
-                            } catch (IOException e) {
-                                throw new java.io.UncheckedIOException(e);
-                            }
-                        });
-            } catch (java.io.UncheckedIOException e) {
-                throw e.getCause();
+    @Scheduled(fixedDelayString = "${fluxcompute.agent.result-retry-ms:10000}")
+    public void retryPending() {
+        if (!properties.isEnabled() || registration.getNodeId() == null) return;
+        try {
+            for (var job : store.list()) {
+                if (!"PENDING".equals(job.state())) continue;
+                try {
+                    upload(job);
+                    store.uploaded(job);
+                } catch (Exception e) {
+                    log.warn("Result for job {} remains pending ({})", job.jobId(), e.getClass().getSimpleName());
+                }
             }
+        } catch (IOException e) {
+            log.error("Cannot read pending job ledger", e);
+        }
+    }
+
+    void upload(JobStore.Job job) throws IOException {
+        Path directory = store.directory(job.jobId());
+        Files.createDirectories(directory);
+        Path zip = directory.resolve("artifacts.zip");
+        ExecutionResult result = job.result();
+        if (!Files.exists(zip)) {
+            try {
+                createZip(directory.resolve("output"), zip);
+            } catch (IOException e) {
+                // Oversized/unsafe/unreadable output must not prevent reporting a terminal failure.
+                result = new ExecutionResult("FAILED", result.exitCode(),
+                        boundedLogs(result.logs() + "\nArtifact collection failed: " + e.getMessage()));
+                store.finish(job.jobId(), result);
+                createEmptyZip(zip);
+            }
+        }
+        var body = new LinkedMultiValueMap<String, Object>();
+        body.add("status", result.status());
+        body.add("exitCode", Long.toString(result.exitCode()));
+        body.add("logs", boundedLogs(result.logs()));
+        body.add("artifacts", new FileSystemResource(zip));
+        client.post().uri("/api/jobs/{jobId}/result", job.jobId())
+                .header("X-FluxCompute-Node-Id", registration.getNodeId().toString())
+                .contentType(MediaType.MULTIPART_FORM_DATA).body(body).retrieve().toBodilessEntity();
+    }
+
+    static String boundedLogs(String logs) {
+        if (logs == null) return "";
+        return logs.substring(0, Math.min(logs.length(), 1_000_000));
+    }
+
+    private void createEmptyZip(Path target) throws IOException {
+        // Even a ZIP with zero entries has a nonempty header, satisfying the existing multipart contract.
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (var zip = new ZipOutputStream(bytes)) { }
+        AtomicFiles.write(target, bytes.toByteArray());
+    }
+
+    void createZip(Path output, Path target) throws IOException {
+        Path partial = target.resolveSibling("artifacts.zip.part");
+        try {
+            try (var zip = new ZipOutputStream(Files.newOutputStream(partial))) {
+                if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) {
+                    if (Files.isSymbolicLink(output)) throw new IOException("Symlink output directory rejected");
+                    long remaining = properties.getMaxArtifactBytes();
+                    int entries = 0;
+                    try (var paths = Files.walk(output)) {
+                        var iterator = paths.iterator();
+                        while (iterator.hasNext()) {
+                            Path file = iterator.next();
+                            if (++entries > properties.getMaxArchiveEntries()) throw new IOException("Too many artifact entries");
+                            if (Files.isSymbolicLink(file)) throw new IOException("Symlink artifact rejected");
+                            if (Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Non-regular artifact rejected");
+
+                            zip.putNextEntry(new ZipEntry(output.relativize(file).toString().replace('\\', '/')));
+                            try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+                                remaining -= WorkloadDownloadService.copyBounded(input, zip, remaining, () -> true);
+                            }
+                            zip.closeEntry();
+                        }
+                    }
+                }
+            }
+            if (Files.size(partial) > properties.getMaxArtifactBytes()) throw new IOException("Compressed artifact size exceeds limit");
+            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(partial);
         }
     }
 }

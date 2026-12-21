@@ -1,159 +1,122 @@
 package com.fluxcompute.agent.service;
 
-import org.springframework.stereotype.Service;
-
 import com.fluxcompute.agent.model.GpuInfo;
 import com.fluxcompute.agent.model.ResourceInfo;
-
-import java.io.*;
+import com.github.dockerjava.api.DockerClient;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
-
+import java.util.concurrent.*;
+import org.springframework.stereotype.Service;
 import oshi.SystemInfo;
-import oshi.hardware.CentralProcessor;
-import oshi.hardware.GlobalMemory;
-import oshi.software.os.OSFileStore;
 
 @Service
-public class ResourceMonitoringService{
+public class ResourceMonitoringService {
     private final SystemInfo systemInfo;
-    private static final long MIN_IDLE_VRAM_MB = 2048L;
-    private static final int MAX_IDLE_UTIL_PCT = 20;
+    private final DockerClient docker;
+    private long[] previousTicks;
+    private volatile boolean nvidiaRuntimeConfigured;
+    private long runtimeCheckedAt;
 
-    public ResourceMonitoringService(SystemInfo systemInfo){
+    public ResourceMonitoringService(SystemInfo systemInfo, DockerClient docker) {
         this.systemInfo = systemInfo;
+        this.docker = docker;
+        previousTicks = systemInfo.getHardware().getProcessor().getSystemCpuLoadTicks();
     }
 
-    public ResourceInfo getCurrentResources()throws Exception{
-            ResourceInfo info = new ResourceInfo();
-            CentralProcessor processor = systemInfo.getHardware().getProcessor();
-            long[] oldTicks =
-                    processor.getSystemCpuLoadTicks();
-    
-            Thread.sleep(1000);
-    
-            double cpuUsage =
-                    processor.getSystemCpuLoadBetweenTicks(oldTicks)
-                            * 100;
-    
-            info.setCpuUsage(cpuUsage);
-    
-            GlobalMemory memory =
-                    systemInfo.getHardware().getMemory();
-    
-            long total =
-                    memory.getTotal();
-    
-            long available =
-                    memory.getAvailable();
-    
-            info.setTotalMemory(total);
-            info.setAvailableMemory(available);
-    
-            double memoryUsage =
-                    ((double) (total - available) / total) * 100;
-    
-            info.setMemoryUsage(memoryUsage);
+    public int getLogicalCpuCount() {
+        return systemInfo.getHardware().getProcessor().getLogicalProcessorCount();
+    }
 
-            List<OSFileStore>   fileStores = systemInfo.getOperatingSystem().getFileSystem().getFileStores();
+    public synchronized ResourceInfo getCurrentResources() {
+        ResourceInfo info = new ResourceInfo();
+        var processor = systemInfo.getHardware().getProcessor();
+        info.setCpuUsage(processor.getSystemCpuLoadBetweenTicks(previousTicks) * 100);
+        previousTicks = processor.getSystemCpuLoadTicks();
+        var memory = systemInfo.getHardware().getMemory();
+        info.setTotalMemory(memory.getTotal());
+        info.setAvailableMemory(memory.getAvailable());
+        info.setMemoryUsage(memory.getTotal() == 0 ? 0
+                : (double) (memory.getTotal() - memory.getAvailable()) / memory.getTotal() * 100);
+        long total = 0;
+        long free = 0;
+        for (var fileStore : systemInfo.getOperatingSystem().getFileSystem().getFileStores()) {
+            total += fileStore.getTotalSpace();
+            free += fileStore.getUsableSpace();
+        }
+        info.setTotalStorage(total);
+        info.setFreeStorage(free);
+        var gpus = detectGpus();
+        info.setGpus(gpus);
+        info.setGpuAvailable(!gpus.isEmpty());
+        return info;
+    }
 
-            long totalStorage=0,freeStorage=0;
-            for(OSFileStore fileStore:fileStores){
-                totalStorage += fileStore.getTotalSpace();
-                freeStorage += fileStore.getFreeSpace();
+    // Hardware presence and container-runtime configuration are different capabilities.
+    public synchronized boolean isNvidiaRuntimeConfigured() {
+        long now = System.nanoTime();
+        if (runtimeCheckedAt == 0 || now - runtimeCheckedAt > TimeUnit.SECONDS.toNanos(30)) {
+            try {
+                var runtimes = docker.infoCmd().exec().getRuntimes();
+                nvidiaRuntimeConfigured = runtimes != null && runtimes.containsKey("nvidia");
+            } catch (Exception e) {
+                nvidiaRuntimeConfigured = false;
             }
-
-            info.setTotalStorage(totalStorage);
-            info.setFreeStorage(freeStorage);
-
-            List<GpuInfo> gpus = getGpuInfo();
-            info.setGpus(gpus);
-            info.setGpuAvailable(!gpus.isEmpty());
-
-            return info;
-    }
-    
-    private List<GpuInfo> getGpuInfo(){
-        if(!hasNvidiaDockerRuntime()){
-            return List.of();        
+            runtimeCheckedAt = now;
         }
-        
-        ProcessBuilder pb = new ProcessBuilder(
-                "nvidia-smi",
-                "--query-gpu=index,uuid,name,memory.total,memory.free,memory.used,utilization.gpu",
-                "--format=csv,noheader,nounits"
-        );
-        
-        pb.redirectErrorStream(true);
-        
-        List<GpuInfo> gpus = new ArrayList<>();
-        try{
-                Process process = pb.start();
-                try(BufferedReader br = new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8))){
-                        String line;
-                        while((line = br.readLine())!=null){
-                                String[] parts = line.split(",\\s*");
-                                if(parts.length<7){
-                                        continue;
-                                }
-                                int index = Integer.parseInt(parts[0].trim());
-                                String uuid = parts[1].trim();
-                                String name = parts[2].trim();
-                                long totalVramMb = parseSafeLong(parts[3]);
-                                long freeVramMb = parseSafeLong(parts[4]);
-                                long usedVramMb = parseSafeLong(parts[5]);
-                                int utilPct = parseSafeInt(parts[6]);
-
-                                boolean idle = freeVramMb >= MIN_IDLE_VRAM_MB && utilPct <= MAX_IDLE_UTIL_PCT;
-                                GpuInfo gpuInfo = new GpuInfo(
-                                                index,
-                                                uuid,
-                                                name,
-                                                totalVramMb,
-                                                freeVramMb,
-                                                usedVramMb,
-                                                utilPct,
-                                                idle
-                                );
-                                gpus.add(gpuInfo);
-                        }
-                }
-                
-                if(!process.waitFor(5, TimeUnit.SECONDS)){
-                        process.destroyForcibly();
-                        return List.of();
-                }
-                int exitValue = process.exitValue();
-                if(exitValue!=0){
-                        return List.of();
-                }
-        }
-        catch(Exception e){
-                System.out.println("Error while executing nvidia-smi: " + e.getMessage());
-                return List.of();
-        }
-        return gpus;
+        return nvidiaRuntimeConfigured;
     }
 
-    private boolean hasNvidiaDockerRuntime(){
-        return true;
-    }
-
-    private Long parseSafeLong(String raw){
-        try{
-            return Long.parseLong(raw.trim());
-        }catch(NumberFormatException e){
-            return 0L;
+    private List<GpuInfo> detectGpus() {
+        Process process = null;
+        try {
+            process = new ProcessBuilder("nvidia-smi",
+                    "--query-gpu=index,uuid,name,memory.total,memory.free,memory.used,utilization.gpu",
+                    "--format=csv,noheader,nounits").redirectErrorStream(true).start();
+            return parseGpus(readProcess(process, 5, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return List.of();
+        } catch (Exception e) {
+            return List.of();
+        } finally {
+            if (process != null && process.isAlive()) process.destroyForcibly();
         }
     }
 
-    private Integer parseSafeInt(String raw){
-        try{
-                return Integer.parseInt(raw.trim());
+    static String readProcess(Process process, long timeout, TimeUnit unit) throws Exception {
+        FutureTask<byte[]> output = new FutureTask<>(() -> process.getInputStream().readNBytes(65_537));
+        Thread reader = Thread.ofVirtual().start(output);
+        try {
+            if (!process.waitFor(timeout, unit)) throw new IOException("GPU query timed out");
+            byte[] bytes = output.get(1, TimeUnit.SECONDS);
+            if (process.exitValue() != 0 || bytes.length > 65_536) throw new IOException("GPU query failed/too large");
+            return new String(bytes, StandardCharsets.UTF_8);
+        } finally {
+            process.destroyForcibly();
+            process.getInputStream().close();
+            reader.interrupt();
         }
-        catch(NumberFormatException e){
-            return 0;
+    }
+
+    static List<GpuInfo> parseGpus(String csv) {
+        List<GpuInfo> result = new ArrayList<>();
+        for (String line : csv.lines().toList()) {
+            String[] parts = line.split(",\\s*");
+            if (parts.length != 7) continue;
+            try {
+                int index = Integer.parseInt(parts[0].trim());
+                long total = Long.parseLong(parts[3].trim());
+                long free = Long.parseLong(parts[4].trim());
+                long used = Long.parseLong(parts[5].trim());
+                int utilization = Integer.parseInt(parts[6].trim());
+                if (index < 0 || total <= 0 || free < 0 || used < 0 || free > total || utilization < 0 || utilization > 100) continue;
+                result.add(new GpuInfo(index, parts[1].trim(), parts[2].trim(), total, free, used,
+                        utilization, free >= 2048 && utilization <= 20));
+            } catch (NumberFormatException invalidMetric) {
+                // Unknown metrics are not zero utilization and must not mark a GPU idle.
+            }
         }
+        return result;
     }
 }

@@ -1,69 +1,95 @@
 package com.fluxcompute.agent.service;
 
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-
-import org.jvnet.hk2.annotations.Service;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fluxcompute.agent.config.AgentProperties;
+import java.io.IOException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fluxcompute.agent.model.ResourceInfo;
 
-@Component 
+@Component
 public class AgentStatusService {
-    private final ResourceMonitoringService resourceMonitoringService;
-    private final ScheduledExecutorService scheduler=Executors.newSingleThreadScheduledExecutor();
+    private static final Logger log = LoggerFactory.getLogger(AgentStatusService.class);
+    private final ResourceMonitoringService resources;
+    private final NodeRegistrationService registration;
+    private final AgentProperties properties;
+    private final ObjectMapper mapper = new ObjectMapper();
     private volatile WebSocketSession session;
-    private final ObjectMapper objectMapper=new ObjectMapper();
+    private volatile Long activeJobId;
+    private volatile long activeCpuNanos;
 
-    public AgentStatusService(ResourceMonitoringService resourceMonitoringService){
-        this.resourceMonitoringService = resourceMonitoringService;
+    public AgentStatusService(ResourceMonitoringService resources, NodeRegistrationService registration,
+                              AgentProperties properties) {
+        this.resources = resources;
+        this.registration = registration;
+        this.properties = properties;
+    }
 
-        scheduler.scheduleAtFixedRate(()->{
-            WebSocketSession curr = session;
-            if(curr==null || !curr.isOpen()){
-                return;
+    @Scheduled(fixedDelayString = "${fluxcompute.agent.heartbeat-ms:3000}")
+    public void report() {
+        if (!properties.isEnabled() || !isConnected()) return;
+        WebSocketSession current = session;
+        try {
+            ObjectNode payload = mapper.valueToTree(resources.getCurrentResources());
+            payload.put("type", "RESOURCE_STATUS");
+            // Optional extension: the current server ignores this object. Existing flat metrics stay unchanged.
+            ObjectNode state = payload.putObject("agentState");
+            state.put("gpuExecutionSupported", false);
+            state.put("nvidiaRuntimeConfigured", resources.isNvidiaRuntimeConfigured());
+            state.put("gpuPercentageEnforced", false);
+            state.put("executionMode", "CPU_ONLY");
+            state.put("activeCpuNanos", activeCpuNanos);
+            if (activeJobId != null) state.put("activeJobId", activeJobId);
+            var allocation = registration.currentAllocation();
+            state.put("allocationFresh", allocation != null);
+            if (allocation != null) {
+                state.put("cpuAllocationPercentage", allocation.cpuPercentage());
+                state.put("gpuAllocationPercentage", allocation.gpuPercentage());
+                state.put("cpuBudgetNanos", allocation.cpuNanos());
             }
-            try{
-                synchronized(curr){
-                    if(curr.isOpen()){
-                        System.out.println("sending resource stats");
-                        ObjectNode response = objectMapper.createObjectNode();
-                        ResourceInfo info = resourceMonitoringService.getCurrentResources();
-                        response.put("type","RESOURCE_STATUS");
-                        response.put("cpuUsage",info.getCpuUsage());
-                        response.put("totalMemory",info.getTotalMemory());
-                        response.put("availableMemory",info.getAvailableMemory());
-                        response.put("memoryUsage",info.getMemoryUsage());
-                        response.put("totalStorage",info.getTotalStorage());
-                        response.put("freeStorage",info.getFreeStorage());
-                        response.put("gpuAvailable",info.isGpuAvailable());
-                        response.set("gpus",objectMapper.valueToTree(info.getGpus()));
-                        synchronized(curr){
-                            if(curr.isOpen()){
-                                curr.sendMessage(new TextMessage(objectMapper.writeValueAsString(response)));
-                            }
-                        }
-                    }
+            synchronized (current) {
+                if (current == session && current.isOpen()) {
+                    current.sendMessage(new TextMessage(mapper.writeValueAsString(payload)));
                 }
             }
-            catch(Exception e){
-                System.err.println("failed to send resource status"+e.getMessage());
-            }
-        },0,3,TimeUnit.SECONDS);
-    }
-
-    public void setSession(WebSocketSession session){
-        this.session = session;
-    }
-
-    public void clearSession(WebSocketSession session){
-        if(this.session == session){
-            this.session = null;
+        } catch (Exception e) {
+            log.warn("Resource report failed ({})", e.getClass().getSimpleName());
+            disconnect(current);
         }
+    }
+
+    public boolean isConnected() {
+        WebSocketSession current = session;
+        return current != null && current.isOpen();
+    }
+
+    public boolean isCurrentSession(WebSocketSession candidate) {
+        return candidate == session && candidate.isOpen();
+    }
+
+    public synchronized void setSession(WebSocketSession connected) { session = connected; }
+
+    public synchronized void clearSession(WebSocketSession closed) {
+        if (session == closed) {
+            session = null;
+            registration.invalidate();
+        }
+    }
+
+    public void disconnect(WebSocketSession current) {
+        if (current == null) return;
+        clearSession(current);
+        try { current.close(); } catch (IOException e) { log.debug("Session close failed", e); }
+    }
+
+    public void disconnect() { disconnect(session); }
+
+    public void setActiveJob(Long jobId, long cpuNanos) {
+        activeJobId = jobId;
+        activeCpuNanos = cpuNanos;
     }
 }

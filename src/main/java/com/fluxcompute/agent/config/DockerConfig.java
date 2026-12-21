@@ -4,6 +4,7 @@ import java.time.Duration;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.beans.factory.annotation.Value;
 
 import com.github.dockerjava.api.DockerClient;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
@@ -14,11 +15,11 @@ import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 public class DockerConfig {
 
     @Bean
-    public DockerClient dockerClient() {
+    public DockerClient dockerClient(@Value("${fluxcompute.agent.docker-host:unix:///var/run/docker.sock}") String dockerHost) {
 
         DefaultDockerClientConfig dockerConfig =
                 DefaultDockerClientConfig.createDefaultConfigBuilder()
-                        .withDockerHost("unix:///var/run/docker.sock")
+                        .withDockerHost(dockerHost)
                         .build();
         System.out.println("Docker host: " + dockerConfig.getDockerHost());
 
